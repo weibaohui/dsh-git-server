@@ -168,7 +168,11 @@ function isVolatileRef(value) {
 }
 
 function unrefConfigValue(value) {
-  return isVolatileRef(value) ? value.get() : value
+  try {
+    return isVolatileRef(value) ? value.get() : value
+  } catch {
+    return undefined
+  }
 }
 
 // 只收与 DEFAULTS 同类型的字段：拆引用后的最终配置与旧宿主明文配置都原样
@@ -179,7 +183,11 @@ function saneConfigValues(raw) {
   for (const [key, rawValue] of Object.entries(raw)) {
     const def = engine.DEFAULTS[key]
     if (def === undefined) continue
-    const value = unrefConfigValue(rawValue)
+    let value = unrefConfigValue(rawValue)
+    if (typeof def === 'number' && typeof value === 'string' && value.trim() !== '') {
+      const n = Number(value)
+      if (Number.isFinite(n)) value = n
+    }
     if (typeof value !== typeof def) continue
     if (typeof value === 'number' && !Number.isFinite(value)) continue
     out[key] = value
@@ -212,6 +220,7 @@ module.exports = {
     let liveSettings = {} // 0.1.7：settings 文档里的实时 volatile 值（事件驱动刷新）
     let memoryPatch = {} // settings 写回失败时的进程内兜底
     let pwFileCache = null
+    let disposed = false
 
     const state = { handle: null, fingerprint: '', error: null, restarting: 0, deps: 'ok' }
 
@@ -448,6 +457,7 @@ module.exports = {
 
     /** 串行化 + 合并 reconcile：同一时刻只跑一次，期间到来多次请求只补跑一次最新配置。 */
     function requestReconcile() {
+      if (disposed) return Promise.resolve(status())
       if (reconcileRunning) {
         reconcilePending = true
         return reconcileRunning
@@ -456,8 +466,9 @@ module.exports = {
         try {
           do {
             reconcilePending = false
+            if (disposed) break
             await reconcile()
-          } while (reconcilePending)
+          } while (reconcilePending && !disposed)
         } catch (e) {
           logger.error(`dsh-git-server: reconcile: ${(e && e.message) || e}`)
         } finally {
@@ -469,6 +480,7 @@ module.exports = {
 
     /** 配置协调器：指纹变化才重启子进程；enabled=false 则停机。 */
     async function reconcile() {
+      if (disposed) return status()
       const cfg = engine.normalizeConfig(effective())
       if (state.retryAt && Date.now() < state.retryAt) return status()
       await ensureAdminPassword(cfg)
@@ -490,10 +502,18 @@ module.exports = {
       try {
         // 依赖自检/自动安装的日志始终可见；子进程自身输出仅在 verbose 模式转发
         await engine.ensureDeps({ logger: (line) => logger.info(`dsh-git-server: ${line}`) })
+        if (disposed) return status()
         state.deps = 'ok'
         const handle = await engine.start(cfg, {
           logger: (line) => { if (process.env.DSH_GIT_SERVER_VERBOSE) logger.info(`dsh-git-server: ${line}`) },
         })
+        // 卸载（插件重载/宿主退出）发生在 start 在途期间：清理函数当时还没拿到
+        // 句柄，这里立即停掉迟到的子进程，绝不让旧实例继续监听。
+        if (disposed) {
+          await handle.stop().catch(() => {})
+          state.handle = null
+          return status()
+        }
         handle.onExit(({ code, stderrTail }) => {
           // 意外退出：清指纹让 reconciler 的下一跳（3s）自动拉起
           if (state.handle === handle) state.handle = null
@@ -559,6 +579,7 @@ module.exports = {
       } else {
         initialReconcileTimer = setTimeout(() => {
           initialReconcileTimer = null
+          liveSettings = readLiveSettings()
           requestReconcile()
         }, 1500)
         if (initialReconcileTimer.unref) initialReconcileTimer.unref()
@@ -862,6 +883,7 @@ module.exports = {
         requestReconcile()
       }, 3000)
       return () => {
+        disposed = true
         clearInterval(restartTimer)
         if (initialReconcileTimer) { clearTimeout(initialReconcileTimer); initialReconcileTimer = null }
         if (state.handle) state.handle.stop().catch(() => {})

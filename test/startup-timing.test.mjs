@@ -171,6 +171,115 @@ test('毒化配置（无 .get 的 {}）时等待 settings 就绪，不用默认�
   }
 })
 
+test('毒化配置 + settings 晚到且无事件：1.5s 兜底先重读 settings，直接用最终端口而非 3400', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dgs-timing-'))
+  const host = makeHost()
+  const starts = []
+  host.state.describe = undefined
+  try {
+    await withStubbedRunner(async () => {
+      runner.ensureDeps = async () => ({ installed: false, missing: [] })
+      runner.start = async (cfg) => { starts.push(cfg.port); return fakeHandle() }
+      plugin.apply(host.ctx, { enabled: {}, port: {}, dataDir: {}, adminPassword: {}, impersonateSecret: {} })
+      await sleep(120)
+      // settings 就绪但不主动发 document-updated（真实 0.3 宿主启动时可能如此）
+      host.state.describe = [{
+        ns: 'dsh-git-server',
+        value: { enabled: true, port: 3413, dataDir, adminPassword: 'pw', impersonateSecret: 'sec' },
+      }]
+      await waitFor(() => starts.length > 0, 2600)
+      assert.deepEqual(starts, [3413], '1.5s 兜底必须先重读 liveSettings')
+      assert.ok(!starts.includes(3400))
+    }, {})
+  } finally {
+    host.dispose()
+  }
+})
+
+test('旧宿主明文配置：首次 reconcile 直接用明文端口，不等待 1.5s 兜底', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dgs-timing-'))
+  const host = makeHost()
+  const starts = []
+  try {
+    await withStubbedRunner(async () => {
+      runner.ensureDeps = async () => ({ installed: false, missing: [] })
+      runner.start = async (cfg) => { starts.push(cfg.port); return fakeHandle() }
+      plugin.apply(host.ctx, { enabled: true, port: 3414, dataDir, adminPassword: 'pw', impersonateSecret: 'sec' })
+      await waitFor(() => starts.length > 0, 600)
+      assert.deepEqual(starts, [3414])
+    }, {})
+  } finally {
+    host.dispose()
+  }
+})
+
+test('毒化配置等待期间卸载：取消 1.5s 兜底定时器，不 spawn', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dgs-timing-'))
+  const host = makeHost()
+  const starts = []
+  try {
+    await withStubbedRunner(async () => {
+      runner.ensureDeps = async () => ({ installed: false, missing: [] })
+      runner.start = async (cfg) => { starts.push(cfg.port); return fakeHandle() }
+      plugin.apply(host.ctx, { enabled: {}, port: {}, dataDir: {}, adminPassword: {}, impersonateSecret: {} })
+      await sleep(30)
+      host.dispose()
+      await sleep(1650)
+      assert.deepEqual(starts, [], '卸载后兜底定时器不得再触发 spawn')
+    }, {})
+  } finally {
+    host.dispose()
+  }
+})
+
+test('插件卸载时撤销 pending reconcile：start 在途返回的迟到句柄被停止，不再 spawn 新配置', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dgs-timing-'))
+  const host = makeHost()
+  const starts = []
+  const handles = []
+  let releaseStart
+  host.state.describe = [{
+    ns: 'dsh-git-server',
+    value: { enabled: true, port: 3411, dataDir, adminPassword: 'pw', impersonateSecret: 'sec' },
+  }]
+  try {
+    await withStubbedRunner(async () => {
+      runner.ensureDeps = async () => ({ installed: false, missing: [] })
+      runner.start = async (cfg) => {
+        starts.push(cfg.port)
+        if (cfg.port === 3411) await new Promise((resolve) => { releaseStart = resolve })
+        const handle = {
+          pid: 5000 + starts.length,
+          stopped: false,
+          onExit() {},
+          async stop() { this.stopped = true },
+        }
+        handles.push(handle)
+        return handle
+      }
+      plugin.apply(host.ctx, {
+        enabled: volatileRef(true),
+        port: volatileRef(3411),
+        dataDir: volatileRef(dataDir),
+        adminPassword: volatileRef('pw'),
+        impersonateSecret: volatileRef('sec'),
+      })
+      await waitFor(() => typeof releaseStart === 'function')
+      // 启动在途时又来了新配置（pending），随后插件卸载
+      host.state.describe[0].value.port = 3412
+      host.emit('settings/document-updated', 'dsh-git-server')
+      host.dispose()
+      releaseStart()
+      await sleep(80)
+      assert.deepEqual(starts, [3411], '卸载后不得再按 pending 配置 spawn 3412')
+      assert.equal(handles.length, 1)
+      assert.equal(handles[0].stopped, true, '卸载后迟到的 start 句柄必须被停止')
+    }, {})
+  } finally {
+    host.dispose()
+  }
+})
+
 test('reconcile 串行合并：并发文档更新不重叠 spawn，只按最新配置重启一次', async () => {
   const dataDir = mkdtempSync(join(tmpdir(), 'dgs-timing-'))
   const host = makeHost()
@@ -312,4 +421,10 @@ test('volatile 引用拆包工具：isVolatileRef / unrefConfigValue / saneConfi
     junk: 'x',
   })
   assert.deepEqual(sane, { enabled: true, port: 3411, dataDir: '/tmp/x' })
+  // 旧宿主明文字符串端口可收敛；异常 getter 不炸 apply，按不可信字段丢弃
+  const throwingRef = { get() { throw new Error('boom') }, [VOLATILE_WRITE]: () => {} }
+  assert.deepEqual(
+    saneConfigValues({ port: '3411', dataDir: throwingRef, enabled: volatileRef(true) }),
+    { enabled: true, port: 3411 },
+  )
 })

@@ -159,24 +159,80 @@ function writeAppIni(cfg) {
 
 let depsInstallInFlight = null
 
+function firstErrorLine(error) {
+  const text = String((error && error.message) || error || '')
+  const line = text.split(/\r?\n/).map((l) => l.trim()).find((l) => l !== '')
+  return line || 'unknown error'
+}
+
+/** 给 better-sqlite3 原生加载失败拼一条可操作错误：附当前 Node ABI/arch 与错误首行。 */
+function nativeSqliteErrorText(error) {
+  const runtime = `Node ${process.version} (ABI ${process.versions.modules}, ${process.platform}-${process.arch})`
+  return (
+    `better-sqlite3 原生模块加载失败（${runtime}）: ${firstErrorLine(error)}。` +
+    '请确认已安装与当前 Node ABI/arch 匹配的 native binding，' +
+    '并在插件目录执行 "npm rebuild better-sqlite3"（或重新 npm install）后重启 dsh'
+  )
+}
+
+/**
+ * 子进程启动前校验 better-sqlite3 真的能加载（同一 Node ABI/arch）并打开内存库。
+ * 仅 resolve() 到 JS 入口不够：native binding 缺失/ABI 不匹配会在 ts-gogs 子进程
+ * 里以 ERR_DLOPEN_FAILED 崩溃，这里提前给出明确修复指引。
+ */
+function checkNativeSqlite(requireFn) {
+  let Database
+  try {
+    Database = requireFn('better-sqlite3')
+  } catch (e) {
+    return { ok: false, error: nativeSqliteErrorText(e), cause: e }
+  }
+  try {
+    const Ctor = Database && Database.default ? Database.default : Database
+    const db = new Ctor(':memory:')
+    try { db.prepare('select 1').get() } finally { db.close() }
+    return { ok: true }
+  } catch (e) {
+    return { ok: false, error: nativeSqliteErrorText(e), cause: e }
+  }
+}
+
+function nativeDepsError(result) {
+  const err = new Error(result.error)
+  err.code = 'NATIVE_DEPS_FAILED'
+  if (result.cause) err.cause = result.cause
+  return err
+}
+
 /**
  * 依赖自检 + 自动安装。`dsh plugin add` 对 link: 包不装依赖、pnpm 默认
  * 还会拦 better-sqlite3 的构建脚本，所以启动前自检关键原生依赖，缺失就在
  * 插件目录自动跑一次 `npm install --omit=dev`（npm 默认执行安装脚本，
  * better-sqlite3 拿预编译产物）。幂等：并发调用共享同一 in-flight。
  */
-function ensureDeps({ logger = () => {} } = {}) {
-  let probe
-  try {
-    const { createRequire } = require('node:module')
-    probe = createRequire(path.join(SERVER_DIR, 'dist', 'index.js'))
-  } catch {}
+function ensureDeps({ logger = () => {}, probe: injectedProbe } = {}) {
+  let probe = injectedProbe
+  if (!probe) {
+    try {
+      const { createRequire } = require('node:module')
+      const req = createRequire(path.join(SERVER_DIR, 'dist', 'index.js'))
+      probe = (name) => req(name)
+      probe.resolve = (name) => req.resolve(name)
+    } catch {}
+  }
   const critical = ['better-sqlite3', 'marked', 'ini', 'busboy']
   const missing = []
   for (const name of critical) {
-    try { probe && probe.resolve(name) } catch { missing.push(name) }
+    try {
+      if (!probe || missing.includes(name)) throw new Error('missing')
+      if (typeof probe.resolve === 'function') probe.resolve(name)
+    } catch { missing.push(name) }
   }
-  if (!missing.length) return { installed: false, missing: [] }
+  if (!missing.length) {
+    const native = checkNativeSqlite(probe)
+    if (!native.ok) throw nativeDepsError(native)
+    return { installed: false, missing: [] }
+  }
   if (depsInstallInFlight) return depsInstallInFlight
   logger(`检测到缺失依赖 ${missing.join(', ')}，自动执行 npm install（首次可能需要 1-2 分钟）…`)
   depsInstallInFlight = new Promise((resolve, reject) => {
@@ -196,10 +252,16 @@ function ensureDeps({ logger = () => {} } = {}) {
       // 装完复检
       const still = []
       for (const name of critical) {
-        try { probe && probe.resolve(name) } catch { still.push(name) }
+        try {
+          if (!probe || still.includes(name)) throw new Error('missing')
+          if (typeof probe.resolve === 'function') probe.resolve(name)
+        } catch { still.push(name) }
       }
-      if (code === 0 && !still.length) resolve({ installed: true, missing: [] })
-      else reject(new Error(`依赖自动安装失败（exit=${code}${still.length ? '，仍缺: ' + still.join(',') : ''}）\n${tail.slice(-600)}`))
+      if (code === 0 && !still.length) {
+        const native = checkNativeSqlite(probe)
+        if (native.ok) resolve({ installed: true, missing: [] })
+        else reject(nativeDepsError(native))
+      } else reject(new Error(`依赖自动安装失败（exit=${code}${still.length ? '，仍缺: ' + still.join(',') : ''}）\n${tail.slice(-600)}`))
     })
   })
   return depsInstallInFlight
@@ -361,4 +423,5 @@ module.exports = {
   writeAppIni,
   start,
   generateSecret,
+  __internals: { firstErrorLine, nativeSqliteErrorText, checkNativeSqlite, nativeDepsError },
 }

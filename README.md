@@ -52,6 +52,7 @@ dsh plugin --profile web add @weibaohui/dsh-git-server -w
 
 | 插件版本 | 适配 dsh 版本 | 备注 |
 |---------|--------------|------|
+| 0.3.1 | 0.3.0-rc.4 | 2026-12-25 修复 issue #3：消除启动首次 spawn 旧端口（3400）竞态与 EADDRINUSE/crashes:1（volatile 配置拆包 + reconcile 串行合并 + 卸载 disposed）；新增 better-sqlite3 native 依赖启动前自检（ABI/arch + 错误首行 + `npm rebuild better-sqlite3` 指引）并反映到 `/api/status` |
 | 0.3.0 | 0.2.2-rc.5 / 0.3.0-rc.4 / 0.3.0-rc.5 | 2026-12-25 修复 issue #1：旧宿主保留 `requestRejection` 回退，新宿主 `auth: 'required'` + owner peer；拒绝统一返回非空 JSON，`connection` 访问/调用异常 fail-closed 403；旧宿主 401/403/503 状态码语义不变 |
 | 0.2.3 | 0.1.7-rc.2 | 当前版本；修复 Config 降级导出 null——宿主 settings schema() 不排除 null，会炸 settings.describe() 拖垮整份设置文档（同 dsh-continue#4） |
 | 0.2.0 | 0.1.7-rc.2 | 已在 @deepseek-ai/dsh@0.1.7-rc.2 下验证运行 |

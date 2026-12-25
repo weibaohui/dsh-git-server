@@ -3,7 +3,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, readFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -35,7 +35,12 @@ test.before(() => {
     encoding: 'utf8',
   })
   const manifest = JSON.parse(out)
-  tarball = join(packDir, manifest[0].filename)
+  const packageManifest = JSON.parse(readFileSync(join(repo, 'package.json'), 'utf8'))
+  const expectedName = `weibaohui-dsh-git-server-${packageManifest.version}.tgz`
+  const records = Array.isArray(manifest) ? manifest : manifest.packages ?? []
+  const packedName = records.map((record) => record?.filename).find(Boolean) ?? expectedName
+  tarball = join(packDir, packedName)
+  assert.ok(existsSync(tarball), `npm pack 未产出 tarball: ${packedName}`)
   entries = execFileSync('tar', ['-tzf', tarball], { encoding: 'utf8' })
     .split('\n')
     .map((line) => line.trim())
